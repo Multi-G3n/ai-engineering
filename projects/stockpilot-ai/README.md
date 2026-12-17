@@ -545,8 +545,9 @@ Operational `created_at`, import batch/row timestamps and coverage `marked_at` e
 is no complete revision history, historical SKU mapping, or guaranteed timestamped availability
 contract. Coverage verified later may therefore appear on earlier dates. As-of bounds sale
 dates; it does not reconstruct historical knowledge. Tests establish temporal isolation of
-demand feature arithmetic, not leakage-free historical information availability. No training
-or backtesting is implemented. Sales also cannot establish unconstrained demand during stockouts.
+demand feature arithmetic, not leakage-free historical information availability. Phase 7 does
+not train models; Phase 8 below adds retrospective statistical evaluation. Sales also cannot
+establish unconstrained demand during stockouts.
 
 Exports require a new directory, reject parent traversal and existing symlink/junction paths,
 and reserve the destination with atomic directory creation. There is no overwrite option.
@@ -576,6 +577,193 @@ They cover source extraction/ownership, missingness, decimal aggregation, date b
 warmup, calendar lags/windows/sample standard deviations, product isolation, target/future
 leakage, quality/readiness, empty exports, checksums, deterministic contents, safe paths
 and unchanged source snapshots. No baseline test assertion changes are required.
+
+## Phase 8: retrospective forecast backtesting
+
+`app/backtesting` evaluates statistical forecasting baselines before any machine learning
+training. `validation.py` loads Phase 7 exports; `baselines.py` implements pure forecasts;
+`evaluation.py` runs chronological evaluation; `metrics.py` computes accuracy; `reporting.py`
+writes deterministic reports. `__main__.py` is the offline CLI and `example.py` verifies an
+isolated synthetic workflow. Normal CLI execution imports neither application database/config
+modules nor Gemini. No dependency, migration, application forecast, inventory, sale or import
+behavior changes are required. This phase does not train ML models.
+
+### Dataset requirements
+
+Input is a Phase 7 schema `1.0` export directory containing `daily_demand.csv`,
+`demand_features.csv` and `dataset_metadata.json`. The quality report can remain alongside
+these files but is not a forecasting input. The loader checks each CSV SHA-256, the combined
+dataset SHA-256, exact schema columns, metadata row counts, requested/effective dates,
+exclusive as-of bounds, product selection, ordering, product/date uniqueness and calendar
+continuity within each product's observation period. It checks complete/unknown/incomplete
+semantics, nonnegative integer targets/counts, decimal money, current SKU consistency, valid
+sources and diagnostic/target consistency. Feature CSV canonical fields must match the daily
+CSV; numeric feature cells must be finite. Engineered feature values are not used as predictors
+and are not recomputed by this loader. Checksums detect corruption, not authenticity: use
+trusted exports because an attacker could replace both data and hashes.
+
+Confirmed zero targets remain zero. Unknown/incomplete targets stay null; observed diagnostic
+sales never become targets. Metadata is whitelisted before reporting; unrelated JSON fields
+are not propagated. Only fixed filenames are read, never filenames supplied by metadata.
+Phase 7's spreadsheet-safe SKU representation is retained; `--sku` accepts the original SKU
+and applies the same encoding when matching. The Phase 7 export must include at least the
+desired historical warmup before evaluation starts: only daily rows actually exported can
+be used as history, even if engineered features were calculated with additional warmup.
+
+### Baselines and origin semantics
+
+| Method | Origin-time observation requirement | Multi-day prediction |
+| --- | --- | --- |
+| `stockpilot` | At least 7 verified days in preceding 28 calendar days | Fixed mean of those verified targets |
+| `naive` | Immediately preceding calendar day verified | Repeat that day's demand |
+| `seasonal_naive` | Required seasonal slots in preceding 7 calendar days verified | Repeat the preceding 7-day pattern |
+| `moving_average_7` | All preceding 7 calendar days verified | Repeat the window mean |
+| `moving_average_14` | All preceding 14 calendar days verified | Repeat the window mean |
+| `moving_average_28` | All preceding 28 calendar days verified | Repeat the window mean |
+
+The StockPilot method reproduces the existing `demand_forecast_history` daily-rate calculation,
+including verified zeros, the inclusive 28-day lookback and the seven-complete-day threshold.
+Parity tests compare it with that service using both historical and operational synthetic
+records. The strict moving averages require every calendar day, unlike StockPilot's
+coverage-aware average. Forecast evaluation preserves fractional daily predictions and their
+sums; it does not apply the application's display/reorder whole-unit ceiling.
+
+At origin T, only targets dated before T are used. Horizon H predicts T through T+H-1,
+inclusive. Every prediction in that window is generated at T; actuals within the window
+never update its naive, seasonal or mean forecasts. A missing required observation makes
+the forecast unavailable rather than imputing zero. For seasonal naive, any missing seasonal
+slot required by that horizon makes the entire path unavailable. Products have separate
+history maps. Target-day coverage is used solely for scoring eligibility, never as a predictor.
+
+Origins run from evaluation start through evaluation end, inclusive, every `--origin-step`
+days. `--origins` supplies an explicit distinct origin list within that range and overrides
+the regular schedule; both the option and actual explicit list are recorded in metadata.
+Default horizons are 1, 7 and 30 days; supported horizons are 1–366 days. Ranges are limited
+to 3,660 calendar days. Individual verified daily actuals can be scored in a partial horizon.
+Cumulative actual demand exists only when the entire window is verified. Predictions after
+evaluation end are retained with null actuals, even if the dataset contains later dates.
+Their daily/cumulative status explains the boundary. No missing actual is fabricated.
+
+Calendar dates retain Phase 7's existing application convention: stored event dates without
+timezone conversion. Evaluation uses explicit dates, independent of the host's current date.
+Report generation timestamps are UTC. Calculations use a fixed 28-digit Decimal context,
+without quantizing or rounding intermediate predictions to whole units or cents. Repeating
+fractions and square roots necessarily have finite numeric precision.
+
+### Metrics and fair comparison
+
+For eligible `(actual, predicted)` pairs, MAE is mean absolute error; RMSE is the square root
+of mean squared error; WAPE is `100 * sum(abs(predicted-actual)) / sum(abs(actual))`;
+mean bias is `mean(predicted-actual)`; percentage bias is
+`100 * sum(predicted-actual) / sum(actual)`. Positive bias means overforecasting. Confirmed
+zeros remain eligible. Empty groups yield null metrics; WAPE and percentage bias are null
+when actual totals are zero. Non-finite/negative demand and forecast values are rejected.
+
+Metrics are separate for daily and cumulative accuracy, method, horizon and product, with
+overall rows pooling products at each horizon. Overall metrics are computed from pooled
+pairs, not averages of product metrics. There is no pooling of daily and cumulative errors
+or of different horizons. `method_specific` metrics use each method's eligible pairs and
+can have different samples. `common_support` requires every selected method to be eligible
+on the identical product, origin, horizon and (for daily scoring) target date. Cumulative
+common support requires the same fully verified windows. Daily common support may therefore
+contain scored days whose full horizon is incomplete.
+
+Every metric row reports forecast availability, actual availability, eligible/skipped counts
+and sample count. Detailed records and metadata expose missing-observation reasons.
+`--min-comparison-samples` defaults to 30, is configurable, and is only a descriptive sample
+screen. `model_comparison.json` lists lowest-MAE methods only when that common-support count
+meets the threshold; otherwise it reports insufficient common support, including empty samples.
+Ties remain ties. It does not select a production-best model or claim statistical significance.
+Selecting fewer methods changes the common-support intersection and must be disclosed when
+comparing reports. Reported counts are scoring pairs/windows, not independent observations:
+overlapping origins and horizons reuse demand dates and can weight them repeatedly.
+
+All evaluations are **retrospective**. Event-date leakage is prevented by strictly preceding
+inputs, origin-frozen forecasting and product isolation. Historical imports and completeness
+declarations may have occurred after a simulated origin; Phase 7 lacks complete revision and
+information-availability history. These results do not establish genuine historical
+point-in-time performance or future production accuracy. There is no random splitting,
+fitted global preprocessing, inventory reconstruction or statistical significance testing.
+
+### CLI and output files
+
+From the project directory, choose a NEW output directory with an existing trusted parent:
+
+```powershell
+..\..\.venv\Scripts\python.exe -m app.backtesting --help
+New-Item -ItemType Directory -Path backtests -Force
+..\..\.venv\Scripts\python.exe -m app.backtesting --input-dir datasets/review-01 --output-dir backtests/review-01 --start-date 2026-02-01 --end-date 2026-02-11 --horizons 1 7 30 --origin-step 1 --min-comparison-samples 30
+# Optional subset / explicit origins:
+..\..\.venv\Scripts\python.exe -m app.backtesting --input-dir datasets/review-01 --output-dir backtests/review-subset --start-date 2026-02-01 --end-date 2026-02-11 --sku SP-1001 --methods stockpilot naive --horizons 1 7 --origins 2026-02-01 2026-02-04
+```
+
+No actual business database, Gemini key or external API is required. Invalid parameters,
+corruption and incompatible datasets fail with an error and nonzero exit status.
+
+| Output | Contents |
+| --- | --- |
+| `forecast_predictions.csv` | Product/SKU, origin, target date, method/horizon, daily prediction/actual, errors, availability, eligibility, status, reason and common-support flag |
+| `horizon_predictions.csv` | Product/origin/method/horizon, cumulative prediction/actual, verified-day count, coverage fraction, errors and eligibility |
+| `forecast_metrics.csv` | Overall per-method/horizon daily and cumulative metrics, on method-specific and common support |
+| `product_metrics.csv` | The same metrics and counts for each product |
+| `model_comparison.json` | Common-support counts, thresholds and descriptive comparison metrics |
+| `backtest_metadata.json` | Input checksum/schema/classification, backtest schema, parameters, requirements, counts, definitions, availability, limitations and output hashes |
+
+Prediction rows sort by product, origin, horizon, canonical method order and target date.
+Equivalent inputs and parameters produce identical report bytes except the UTC metadata
+generation timestamp. Metadata contains SHA-256 for the other five files; it has no recursive
+self-checksum. JSON Decimals are full-precision strings; CSV nulls are empty cells, not zeros.
+Formula-like text receives the same apostrophe prefix used by Phase 7; numeric negative bias
+remains numeric. No credentials, administrator/session information or unrelated database
+fields are exported.
+
+Output directories are reserved with atomic creation and existing destinations are never
+overwritten. Parent traversal and existing symlink/junction paths are rejected. Use trusted
+parent directories and appropriate OS permissions; hostile concurrent path replacement is
+not addressed. An I/O failure can leave a partial new directory: retry with a fresh path.
+Generated `backtests/` and test scratch directories are Git-ignored. Other destinations need
+equivalent access controls and ignore rules. Evaluation currently holds files, forecast rows
+and metrics in memory; large product/origin/horizon grids will need bounded processing.
+
+### Synthetic verification workflow
+
+```powershell
+..\..\.venv\Scripts\python.exe -m app.backtesting.example --help
+..\..\.venv\Scripts\python.exe -m app.backtesting.example --output-dir backtests/phase8-example
+```
+
+This writes a compatible synthetic Phase 7 export under `dataset/` and reports under `reports/`.
+It opens no database. Five products cover constant demand, increasing demand, a weekly pattern
+including confirmed zeros, unknown/incomplete days and short history. The span is 140 days;
+evaluation runs March 2 through May 20, 2026, every seven days, for horizons 1/7/30, with an
+explicit comparison threshold of five. It verifies selected predictions, cumulative totals,
+metric calculations, missingness, forecast availability, common-support equality, report
+checksums and reproducibility through a second temporary report directory.
+
+Known synthetic checks at the first origin: constant demand forecasts are 10; increasing
+demand is actually 61, naive predicts 60, and MA7 predicts 57. Seven-day trend actual totals
+448 versus naive 420. Seasonal naive exactly reproduces the weekly synthetic pattern.
+The following one-day trend comparison uses the same 12 origins for every method:
+
+| Method | Common samples | MAE | Mean bias |
+| --- | ---: | ---: | ---: |
+| StockPilot | 12 | 14.5 | -14.5 |
+| Naive | 12 | 1 | -1 |
+| Seasonal naive | 12 | 7 | -7 |
+| MA7 | 12 | 4 | -4 |
+| MA14 | 12 | 7.5 | -7.5 |
+| MA28 | 12 | 14.5 | -14.5 |
+
+These constructed patterns are verification fixtures, not evidence that one method is best
+for actual business products. For manual inspection, review null actuals on unknown/boundary
+dates, compare common-support counts, and recompute a file hash against `backtest_metadata.json`.
+
+Focused tests cover input integrity/semantics, baseline parity, all methods, origin/horizon
+boundaries, frozen forecasts, leakage, metrics, support fairness, CLI failures, safety,
+deterministic reports and the synthetic workflow. All existing assertions are retained.
+The existing Phase 7 real-symlink test may skip on Windows without symlink privileges;
+the Phase 8 link guard also has a privilege-independent mocked-path test. The existing
+Starlette/httpx deprecation warning is unrelated and no dependencies are changed to suppress it.
 
 ## Phase 5.1 verification
 
