@@ -765,6 +765,296 @@ The existing Phase 7 real-symlink test may skip on Windows without symlink privi
 the Phase 8 link guard also has a privilege-independent mocked-path test. The existing
 Starlette/httpx deprecation warning is unrelated and no dependencies are changed to suppress it.
 
+## Phase 9: optional supervised demand forecasting experiments
+
+Phase 9 adds offline supervised learning under `app/ml/`. It does not change existing
+FastAPI routes, inventory/sales/import behavior, the dashboard, Gemini settings or the
+StockPilot statistical formula. There is no automatic promotion. Statistical forecasting
+uses fixed arithmetic rules; these supervised regressors learn numerical demand relationships
+from verified labels; Gemini remains a separate generative AI explanation service. No Gemini
+or other API call is part of ML training, evaluation or inference.
+
+### Optional environment and Windows runtime
+
+`requirements.txt` remains unchanged. `requirements-ml.txt` pins the directly used optional
+dependencies verified on **CPython 3.13.16, Windows x64**: NumPy 2.5.4, SciPy 1.18.1,
+scikit-learn 1.9.1 and Joblib 1.6.0. Pandas and Matplotlib are not required by this implementation.
+Installation is an operator action in an authorized environment; development does not install
+or upgrade packages automatically:
+
+```powershell
+..\..\.venv\Scripts\python.exe -m pip install -r requirements-ml.txt
+..\..\.venv\Scripts\python.exe -m app.ml smoke
+..\..\.venv\Scripts\python.exe -m pip check
+```
+
+The normal application never imports optional ML libraries. CLI help, dataset validation,
+feature construction and statistical fallback use the standard library and existing code.
+Invoked training/trusted loading import optional packages lazily and report clear dependency
+errors. The smoke command checks SciPy Pythran import and fits/predicts with all four models.
+
+Windows Code Integrity previously blocked `scipy/linalg/_linalg_pythran.cp313-win_amd64.pyd`
+(Event IDs 3077/3033). The cause of the intermittent restriction remains unresolved. Current
+runtime checks passed, but if the restriction returns, **stop and refer it to authorized IT**.
+Do not alter security policies, disable antivirus/Application Control, or bypass enterprise
+controls. Import/DLL failures are fatal runtime errors rather than reasons to retry around
+security controls. Simulated runtime-block tests verify this behavior without changing OS policy.
+
+### Architecture, inputs and feature semantics
+
+`config.py` bounds experiments; `dataset.py` extends Phase 8 integrity validation;
+`features.py` defines the allowlist; `splitting.py` implements chronological boundaries and
+purged labels; `models.py` owns lazy estimators/postprocessing; `training.py` freezes selection
+before final testing; `evaluation.py` reuses Phase 8 baselines and metrics; `registry.py` stores
+trusted artifacts; `inference.py` exposes standalone fallback; `saved_evaluation.py` evaluates
+frozen models later; `reporting.py`, `__main__.py` and `example.py` provide reports and workflows.
+No database schema changes or migrations are needed.
+
+Input must be a compatible Phase 7 schema `1.0` export. Phase 8 checks both CSV digests,
+the combined digest, canonical target/diagnostic consistency, product/date ordering and
+uniqueness, calendar continuity, and coverage/null semantics. ML additionally validates exact
+feature definitions and recomputes feature semantics from exported verified demand wherever
+the required history exists. Calendar, lag, rolling-statistic and historical coverage values
+must agree; non-finite, fractional demand lags or invalid counts are rejected even if files
+have been rehashed. The earliest exported feature rows can legitimately depend on Phase 7's
+unexported warmup. Those unavailable portions cannot be independently verified, and are never
+trusted as model inputs: all model features are rebuilt from the exported daily history.
+
+The fixed allowlist is `day_of_week`, `day_of_month`, `month`, `is_weekend`,
+`lag_1/7/14/28`, and `completed_days_N`, `rolling_mean_N`, `rolling_std_N` for N=7/14/28.
+Names and definitions match Phase 7. Every demand/coverage feature uses calendar dates strictly
+before its origin. Standard deviations use the Phase 7 sample convention. Only calendar
+features for the origin itself are used. Product identifiers/SKUs are grouping and lookup
+metadata, never numeric predictors. Target-day units/value/count, diagnostics, coverage,
+current inventory/prices, and administrator information are prohibited.
+
+Missing-feature policy is deliberately strict: drop a training origin or return unavailable
+ML when any allowlisted feature is missing. There is no imputation. This requires a fully
+verified preceding 28-day window; historical coverage counts retain their true semantics.
+Only complete verified demand becomes a target. Confirmed zeros are retained. Unknown or
+incomplete demand stays null and diagnostic sales never become labels. Reports expose missing
+targets, missing features, purged windows and usable sample counts. Models are per product.
+
+### Chronological development and untouched final test
+
+By default, calendar span is divided approximately 60% training, 20% validation and 20% final
+test. Actual inclusive date boundaries are recorded. Explicit `--start-date`, `--train-end`,
+`--validation-end` and `--test-end` override the calendar boundaries; supply training and
+validation end together. There is no random splitting or temporal shuffling.
+
+Development uses 1–3 expanding validation folds (default 2). Each fold fits only examples
+whose entire multi-output label window is dated on/before the day preceding that fold.
+Boundary-overlapping labels are purged, including labels crossing final-test start. Linear
+and Ridge scalers are fitted inside each training-only sklearn pipeline. Trees have no
+scaler. Folds may incorporate earlier validation observations after those observations become
+event-date history, but never the current fold's future labels during fitting.
+
+Hyperparameters are selected by lowest validation **cumulative MAE at the maximum requested
+horizon**, aggregated across folds. All candidates, secondary metrics, training cutoffs,
+readiness, seeds and sample counts are reported. Candidate order deterministically breaks
+ties. Baseline challengers are selected separately per product/horizon using validation-only
+cumulative MAE on identical common support for all six statistical methods. Configuration,
+selected candidates, challengers and acceptance policy are frozen and hashed before any
+holdout scoring. Selected models are refitted using eligible development examples only.
+Final test confirms the frozen choices; failed confirmation rejects a model without tuning
+it again. Repeat runs used for reproducibility are not a hyperparameter search on test results.
+
+### Direct multi-day strategy and bounded models
+
+Supported horizons are 1, 7 and 30. The model learns a direct vector of daily targets
+T..T+max_horizon-1 from a single origin-T feature vector. Linear/Ridge and forest regressors
+support joint multi-output targets; Gradient Boosting uses one independent regressor per lead
+through `MultiOutputRegressor`. Each lead has its own target/output, with no actual in-window
+observations used to construct later inputs. Predictions for shorter requested horizons use
+the vector prefix. Daily and cumulative predictions are reported separately.
+
+This strategy avoids treating recursive simulated demand as verified history or manufacturing
+future completed-day counts. It does not read future exported feature rows, append predictions
+to observed history, or assert future coverage. The cost is requiring fully verified labels
+across the maximum training horizon, so missing observations can sharply reduce readiness.
+
+Bounded candidates are: Linear Regression (one configuration), Ridge alpha 0.1/1/10,
+Random Forest depth 4/8 with minimum leaf size 2, and Gradient Boosting learning rate
+0.05/0.1, depth 2 and minimum leaf size 3. Tree count is explicit, 8–64 (default 24).
+Seeds are explicit and ensemble/multi-output parallelism is one worker. Searches never grow
+outside these grids. Forest outputs share tree splits; Gradient Boosting has independent
+lead estimators. No neural network or additional boosting framework is used.
+
+Raw predictions must be finite. Negative predictions are clipped to zero, fractional values
+remain fractional, and clipped counts are reported. Validation, holdout and standalone
+inference use the same postprocessing. Invalid paths become unavailable and fail availability
+criteria. No predictions are silently rounded to whole units. Estimator arithmetic uses
+the verified runtime's floating precision; scoring reuses Phase 8's fixed 28-digit Decimal
+metrics without deliberate intermediate quantization.
+
+### Readiness, comparison and experimental acceptance
+
+Defaults require 60 usable training samples, a 60-day usable training span, 15 eligible
+validation origins, 15 final-test origins and 15 pairwise common-support origins. Linear/Ridge
+also require at least feature-count+1 samples; tree models require at least twice their minimum
+leaf size. Configured requirements are never lowered automatically. The maximum horizon,
+missing features/labels and fold size all affect counts. These are engineering screens, not
+statistical guarantees. A Phase 7 28-day availability threshold does not establish ML readiness.
+
+All six Phase 8 baselines are retained. Reports provide method-specific and all-method common
+support for daily/cumulative, product/overall and horizon-specific metrics. All-method support
+includes every selected ML method, so it may be empty for insufficient products; counts remain
+explicit. Pairwise comparisons use identical product/origin/horizon/actual windows for each
+ML model and its validation-selected challenger. No method is ranked across incompatible
+samples. MAE, RMSE, WAPE and both bias definitions retain Phase 8 behavior; undefined percentage
+metrics stay null. Relative improvement is `100*(baseline_MAE-ML_MAE)/baseline_MAE`, unavailable
+when baseline MAE is zero.
+
+Acceptance is per model and horizon. It requires training readiness, enough validation and
+test pairwise common support, finite available predictions, at least 80% forecast availability
+and at least 5% relative MAE improvement in **both** validation and holdout. Thresholds are
+configurable before testing. Availability counts origin paths, including origins whose actual
+window is incomplete. Perfect-zero-error challengers have undefined relative improvement;
+models cannot claim improvement over them. Failed validation remains rejection even if final
+test looks good. These decisions are experimental and do not establish significance, future
+accuracy or production suitability.
+
+### Trusted local registry and standalone inference
+
+Create an existing controlled registry directory, then explicitly acknowledge trust with
+`--trust-local-registry`. The flag is an assertion of trust, not an ACL audit or authentication
+mechanism. Only administrators/operators who control the local directory and its writers
+should grant it. There are no upload routes or arbitrary artifact-path arguments.
+
+Each new `models/<run_id>/` contains `manifest.json`, `feature_schema.json`,
+`training_metadata.json`, `evaluation_summary.json` and fixed `p<ID>-<model_type>.joblib`
+artifacts. Manifests record identities, schema/strategy, product/current SKU, supported and
+accepted horizons, boundaries, parameters, seed, dataset checksum, runtime/library versions,
+artifact hashes, UTC creation time and limitations. Unselected/insufficient models are absent;
+trained rejected models remain explicitly rejected. Run identifiers cannot overwrite existing
+runs. Registry inspection rejects traversal, symlinks/junctions, unexpected files, checksum,
+metadata, feature-schema and runtime incompatibilities before deserialization. Loaded estimator
+type and feature dimension are also checked. Exact pinned library versions and matching Python
+major/minor are required for reload; serialized model bytes are not promised identical across
+environments.
+
+**Joblib/pickle can execute code during loading. Never load untrusted or uploaded artifacts.**
+Hashes establish integrity relative to the manifest, not authenticity or trust. A writer able
+to replace the registry can replace artifacts and hashes; restrict directory write access
+through existing OS controls. No Windows security policy or ACL is changed by this code.
+
+Saved-model information cutoff includes the final holdout acceptance decision, not just the
+development training cutoff. Standalone inference requires origin strictly after that cutoff,
+compatible product/current SKU/features, and acceptance for the requested horizon. Earlier
+origins, rejected/incompatible/unavailable ML, missing features or optional dependencies use
+an explicit StockPilot fallback. If seven verified days in the preceding 28 are also absent,
+prediction is unavailable. Provenance includes status, reason, model/run version, target dates,
+daily/cumulative values and clipping count. Runtime security/import failures remain fatal and
+are not hidden by fallback. Inference never changes production routes or Gemini.
+
+### CLI and reports
+
+```powershell
+..\..\.venv\Scripts\python.exe -m app.ml --help
+..\..\.venv\Scripts\python.exe -m app.ml train --help
+..\..\.venv\Scripts\python.exe -m app.ml evaluate --help
+..\..\.venv\Scripts\python.exe -m app.ml predict --help
+New-Item -ItemType Directory -Path models,ml-runs -Force
+# Use a compatible Phase 7 export with sufficient training and evaluation history:
+..\..\.venv\Scripts\python.exe -m app.ml train --input-dir datasets/history --output-dir ml-runs/review-01 --registry-dir models --trust-local-registry --run-id review-01 --horizons 1 7 30 --seed 42
+```
+
+Training supports SKU/model selection, explicit calendar boundaries, sample/span/common-support
+requirements, availability/improvement policy, origin step, fold count, tree cap and seed.
+The output/run must be new. Invalid arguments, missing dependencies and corrupt/incompatible
+datasets produce nonzero status with clear errors. Training final-test evaluation is part of
+`train`; the separate `evaluate` command evaluates already-frozen accepted registry models on
+later event dates after their information cutoff, without retuning or changing acceptance.
+
+Training outputs are `training_summary.json`, `training_candidates.csv`,
+`validation_metrics.csv`, `test_metrics.csv`, `baseline_comparison.csv`, `ml_predictions.csv`,
+`horizon_predictions.csv`, `model_selection.json` and `run_metadata.json`. They include candidate
+and readiness details, frozen selection hash, boundaries, per-product and aggregate metrics,
+all-method and pairwise support, prediction status/availability, clipping counts, acceptance,
+artifact hashes and limitations. Run metadata hashes the other eight report files; it has
+no recursive self-checksum. Standalone predictions expose fallback decisions explicitly.
+
+Equivalent data/configuration/runtime produce reproducible predictions and metric contents.
+UTC generation timestamps are excluded from deterministic comparisons. Reports use stable
+ordering, full-precision numeric representations, null empty CSV cells and spreadsheet-safe
+text. Fresh output directories are reserved atomically; traversal/link paths and existing
+outputs are rejected. Use trusted local parents; hostile concurrent path replacement is not
+addressed. Partial new directories can remain after I/O failure; retry with a new destination.
+`models/`, `ml-runs/`, generated `datasets/` and test scratch paths are Git-ignored. Keep outputs
+elsewhere out of Git with equivalent permissions and ignore rules.
+
+### Synthetic verification and measured results
+
+```powershell
+..\..\.venv\Scripts\python.exe -m app.ml.example --help
+..\..\.venv\Scripts\python.exe -m app.ml.example --output-dir ml-runs/phase9-example
+```
+
+This opens no business database and uses no APIs. Seven synthetic products cover stable,
+increasing, weekly, nonlinear, intermittent, gapped and short history. Established products
+have 600 days; short history has 40. A fixed seed is recorded. The experiment ends at day 560,
+leaving 40 exported days for later standalone inference/evaluation. The example keeps default
+sample thresholds, uses a three-day origin step and eight trees for bounded runtime.
+
+Measured example boundaries: training January 1–December 2, 2025; expanding validation
+December 3, 2025–March 24, 2026; final holdout March 25–July 14, 2026. It trains 20 experimental
+models for five established products. Gapped and short histories fail readiness. Across seven
+products × four model types × three horizons, 8 decisions were accepted and 76 rejected.
+The example checks trusted reload equality, deterministic refits for linear/forest models,
+unchanged report bytes except timestamps, registry/report hashes, earlier-origin refusal,
+rejected-model fallback and unavailable fallback with insufficient history.
+
+Selected **seven-day cumulative** measured comparisons below use pairwise common support:
+34 validation origins and 36 final-test origins for every listed row. Values are displayed
+rounded; reports retain unrounded metrics. Challengers were selected using validation only.
+
+| Synthetic product / model | Challenger | Validation ML MAE | Validation baseline MAE | Final ML MAE | Final baseline MAE | Accepted |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| Trend / Linear | Naive | <0.000001 | 28 | <0.000001 | 28 | Yes |
+| Trend / Ridge | Naive | 195.747 | 28 | 0.084 | 28 | No: validation failed |
+| Trend / Forest | Naive | 446.300 | 28 | 663.846 | 28 | No |
+| Trend / Boosting | Naive | 963.084 | 28 | 1323.464 | 28 | No |
+| Nonlinear / Linear | Naive | 8.066 | 13.471 | 1.969 | 13.889 | Yes |
+| Nonlinear / Ridge | Naive | 10.945 | 13.471 | 2.276 | 13.889 | Yes |
+
+Stable/weekly perfect-baseline cases remain rejected because relative improvement over zero
+error is undefined. Synthetic patterns do not establish superiority on actual products.
+
+After generating the example, inspect later frozen-model evaluation and prediction with:
+
+```powershell
+..\..\.venv\Scripts\python.exe -m app.ml evaluate --input-dir ml-runs/phase9-example/dataset --output-dir ml-runs/phase9-example/later-evaluation --registry-dir ml-runs/phase9-example/models --trust-local-registry --run-id synthetic-seed-42 --start-date 2026-07-15 --end-date 2026-08-23 --sku SYNTHETIC-TREND --models linear --horizons 1 7 30 --origin-step 3
+..\..\.venv\Scripts\python.exe -m app.ml predict --input-dir ml-runs/phase9-example/dataset --output-dir ml-runs/phase9-example/later-prediction --registry-dir ml-runs/phase9-example/models --trust-local-registry --run-id synthetic-seed-42 --model-id p2-linear --sku SYNTHETIC-TREND --origin 2026-07-15 --horizon 7
+```
+
+Later evaluation emits Phase 8-style prediction/metric/comparison files with frozen model
+provenance. Rejected/absent models remain unavailable beside statistical forecasts. The command
+does not infer new acceptance decisions from these later results.
+
+### Retrospective and production limits
+
+All data and scores remain retrospective. Event-date feature/label isolation does not prove
+historical information availability: imports/coverage may be later, revisions cannot be
+reconstructed, current SKU is not historical metadata, sales omit unconstrained demand and
+stockout losses, and overlapping origins/windows are dependent. Models trained today are not
+evidence that those artifacts existed at earlier simulated dates. Scores and engineering
+acceptance screens do not establish significance or guarantee future accuracy.
+
+This initial framework holds source rows, candidates and forecast reports in memory; wide
+product/origin grids need bounded streaming in future work. Direct labels and strict features
+can reject useful but sparse histories. Calendar/lag features omit holidays, promotions,
+stockouts and causal supply signals. There is no automatic promotion, production serving,
+artifact signing, drift monitoring, scheduler, retraining policy or business-data validation
+study. Controlled registry permissions and human review remain operator responsibilities.
+
+Tests cover dependency isolation, input/feature corruption, target/future/coverage/product
+isolation, chronological purging, training-only preprocessing, all four estimators including
+one-day-only training, deterministic seeds, frozen selection, direct multi-day prediction,
+metrics/support/acceptance, clipping, all estimator reloads, registry trust/path/integrity,
+origin eligibility, explicit fallback, CLI, reproducible reports and the full synthetic workflow.
+All pre-existing assertions are retained. The original Windows symlink privilege skip and
+Starlette/httpx warning remain documented; no package is changed to suppress them.
+
 ## Phase 5.1 verification
 
 The suite sets test-only configuration before importing the application. Existing workflow tests use temporary SQLite databases, configuration tests use temporary `.env` files, and fresh-process entry-point tests run initialization, administrator creation, sample seeding and backup only against explicit temporary databases. Gemini client creation is blocked in tests; assistant responses remain mocked. No live Gemini request is needed.
